@@ -1,0 +1,55 @@
+@import "tailwindcss";
+
+.draggable {
+  -webkit-app-region: drag;
+}
+
+.no-drag {
+  -webkit-app-region: no-drag;
+}
+
+button,
+input,
+textarea,
+a {
+  -webkit-app-region: no-drag;
+}
+
+:root {
+  font-family: 'Google Sans', 'Segoe UI', Roboto, system-ui, -apple-system, sans-serif;
+  
+  /* Gemini Dark Mode Colors */
+  --gemini-bg-primary: #131314;
+  --gemini-bg-secondary: #1e1f20;
+  --gemini-bg-tertiary: #282a2c;
+  --gemini-accent-blue: #8ab4f8;
+  --gemini-accent-blue-dark: #4285f4;
+  --gemini-text-primary: #e8eaed;
+  --gemini-text-secondary: #9aa0a6;
+  --gemini-border: #3c4043;
+  --gemini-hover: #303134;
+}
+
+body {
+  background: linear-gradient(135deg, #0f1419 0%, #1a1d29 50%, #0d1117 100%);
+  color: var(--gemini-text-primary);
+}
+
+/* Scrollbar styling */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--gemini-bg-secondary);
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--gemini-border);
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--gemini-text-secondary);
+}
