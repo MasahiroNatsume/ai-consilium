@@ -8,6 +8,7 @@ import { Bot, MessageSquare, AlertCircle, Settings, Check, XCircle, Minimize2, M
 import { useDiscussion } from './hooks/useDiscussion';
 import { LLMService, type LLMModel } from './services/llmService';
 import './index.css';
+// Force reload due to previous syntax error in orchestratorPrompt.ts
 
 // Declare electron API types
 declare global {
@@ -24,15 +25,16 @@ function App() {
   const {
     messages, isDiscussing, error, startDiscussion, stopDiscussion, clearHistory,
     failedModels, selectedDomain, setSelectedDomain, selectedLanguage, setSelectedLanguage,
-    // Live Document
-    liveDocument,
+    // New context variables
+    targetQuestion,
+    dynamicHypothesis,
+    decidedContext,
+    scratchpad,
     isDocumentUpdating,
     showDocumentPanel,
     setShowDocumentPanel,
-    // Tree Logic
-    discussionTree,
-    treeMode,
-    setTreeMode,
+    logicTreeNodes,
+    currentTreeLayer,
   } = useDiscussion();
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
@@ -92,10 +94,29 @@ function App() {
     setShouldAutoScroll(true); // Force scroll on user message
   };
 
+  const [modelStatuses, setModelStatuses] = useState<Record<string, 'ok' | 'error' | 'loading'>>({});
+
   const toggleModel = (id: string) => {
     setSelectedModelIds(prev =>
       prev.includes(id) ? prev.filter(m => m !== id) : [...prev, id]
     );
+  };
+
+  const handleCheckAvailability = async () => {
+    // Check all models (or just selected? Let's check all to help user filter)
+    const newStatuses: Record<string, 'loading'> = {};
+    models.forEach(m => newStatuses[m.id] = 'loading');
+    setModelStatuses(prev => ({ ...prev, ...newStatuses }));
+
+    // Run checks in parallel but maybe batched? For now, simple parallel with limit?
+    // Browser might limit connections. Let's just map all.
+    await Promise.all(models.map(async (model) => {
+      const isOk = await LLMService.checkModelStatus(model.id);
+      setModelStatuses(prev => ({
+        ...prev,
+        [model.id]: isOk ? 'ok' : 'error'
+      }));
+    }));
   };
 
   const handleScroll = () => {
@@ -315,12 +336,14 @@ function App() {
 
         {/* Right Pane: Persistent Minutes/Logic Tree Sidebar (30-40%) */}
         <DocumentPanel
-          document={liveDocument}
+          decidedContext={decidedContext}
+          scratchpad={scratchpad}
+          targetQuestion={targetQuestion}
+          dynamicHypothesis={dynamicHypothesis}
+          currentTreeLayer={currentTreeLayer}
           isUpdating={isDocumentUpdating}
           messages={messages}
-          discussionTree={discussionTree}
-          treeMode={treeMode}
-          onTreeModeChange={setTreeMode}
+          logicTreeNodes={logicTreeNodes}
         />
       </div>
 
@@ -363,6 +386,8 @@ function App() {
                 onDomainChange={setSelectedDomain}
                 selectedLanguage={selectedLanguage}
                 onLanguageChange={setSelectedLanguage}
+                modelStatuses={modelStatuses}
+                onCheckAvailability={handleCheckAvailability}
               />
             </>
           )}

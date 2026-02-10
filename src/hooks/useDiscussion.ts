@@ -1,15 +1,9 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { LLMService, type LLMMessage } from '../services/llmService';
-import { getSystemPrompt, type Domain, type Role } from '../prompts/domainPrompts';
+import { type Domain } from '../prompts/domainPrompts';
 import type { MetaBlock } from '../types/metaBlock';
-import { MetaBlockParser } from '../services/verification/MetaBlockParser';
-import { L1Validator } from '../services/verification/L1Validator';
-import { DCSCalculator } from '../services/dcsCalculator';
 import type { DCSMetrics } from '../types/dcsMetrics';
-import { DEFAULT_DCS_THRESHOLDS } from '../types/dcsMetrics';
-import type { DiscussionTree } from '../types/treeNode';
-import { buildTreeFromMessages } from '../services/tree/TreeBuilder';
-import { SimilarityChecker } from '../services/dcs/SimilarityChecker';
+import { ORCHESTRATOR_DEFINE_PROMPT, ORCHESTRATOR_INTEGRATE_PROMPT } from '../prompts/orchestratorPrompt';
 
 export interface Message {
     id: string;
@@ -17,28 +11,25 @@ export interface Message {
     agentName?: string;
     content: string;
     timestamp: number;
-    metaBlock?: Partial<MetaBlock>; // Structured Meta-Block data (if parsed)
-    validationErrors?: string[]; // L1 validation errors
-    validationWarnings?: string[]; // L1 validation warnings
-
-    // DCS Metrics (Week 3 - Master Prompt Integration)
+    metaBlock?: Partial<MetaBlock>;
+    validationErrors?: string[];
+    validationWarnings?: string[];
     dcsMetrics?: DCSMetrics;
-
-    // Logic Tree Integration (Phase A - Week 3: Made required for DCS validation)
-    treeNodeId: string;           // Links this message to a specific tree node (e.g., "1.2.3") - NOW REQUIRED
-    treeOperation: 'create' | 'expand' | 'prune' | 'validate'; // What this message does to the tree - NOW REQUIRED
-    nodeEvidence?: string;        // Evidence supporting this tree node
-    nodeConfidence: number;       // Confidence level for this node (0-1)
+    treeNodeId: string;
+    treeOperation: 'create' | 'expand' | 'prune' | 'validate';
+    nodeEvidence?: string;
+    nodeConfidence: number;
 }
 
-// Role Definitions (now using domain-specific prompts)
-type AgentRole = Role; // 'thesis' | 'antithesis' | 'synthesis'
-
-// Week 4: Constraint System Constants
-const TIMEOUT_MS = 10000; // 10 seconds
-const FALLBACK_MODEL = 'deepseek/deepseek-chat:cloud'; // Fast lightweight model
-const CONVERGENCE_THRESHOLD = 0.5;
-const CONVERGENCE_COUNT = 3;
+// Logic Tree Node type
+export interface LogicTreeNode {
+    id: string;
+    label: string;
+    parentId?: string;
+    children?: LogicTreeNode[];
+    status?: 'selected' | 'discarded' | 'pending';
+    score?: { impact: number; feasibility: number; reason?: string };
+}
 
 export const useDiscussion = () => {
     const [messages, setMessages] = useState<Message[]>([]);
@@ -49,149 +40,133 @@ export const useDiscussion = () => {
     const [selectedDomain, setSelectedDomain] = useState<Domain>('general');
     const [selectedLanguage, setSelectedLanguage] = useState<'en' | 'ja'>('en');
 
-    // Role mapping: modelId -> Role
-    const [roleAssignments, setRoleAssignments] = useState<Record<string, AgentRole>>({});
+    // === NEW: Variable-based Context Management ===
+    const [userTopic, setUserTopic] = useState<string>(''); // Original user input
+    const [contextSummary, setContextSummary] = useState<string>(''); // NEW: Shared context summary
+    const [targetQuestion, setTargetQuestion] = useState<string>('');
+    const [dynamicHypothesis, setDynamicHypothesis] = useState<string>('');
+    const [peerIdeas, setPeerIdeas] = useState<string[]>([]);
+    const [decidedContext, setDecidedContext] = useState<string>('');
+    const [scratchpad, setScratchpad] = useState<string>('');
+    const [logicTreeNodes, setLogicTreeNodes] = useState<LogicTreeNode[]>([]);
+    const [currentTreeLayer, setCurrentTreeLayer] = useState<number>(0);
+    const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null); // Track selected node for hierarchy
 
+    // Legacy compatibility
+    const [isDocumentUpdating, setIsDocumentUpdating] = useState(false);
+    const [showDocumentPanel, setShowDocumentPanel] = useState(true);
 
     const isProcessingRef = useRef(false);
     const shouldContinueRef = useRef(false);
 
-    // Live Document State (for real-time documenter summary)
-    const [liveDocument, setLiveDocument] = useState<string>('');
-    const [isDocumentUpdating, setIsDocumentUpdating] = useState(false);
-    const [showDocumentPanel, setShowDocumentPanel] = useState(true);
-
-    // Week 4: DCS Convergence Detection
-    const [dcsHistory, setDcsHistory] = useState<number[]>([]);
-
-    // Initial Agents (Legacy display names, now purely visual placeholders if we rotate models)
-    // Actually, we should just use "Agent 1", "Agent 2" or map models to agents?
-    // User wants "Agent Name" to potentially reflect role?
-    // Let's keep generic names but append Role in UI.
-
     const addMessage = (msg: Message) => {
         setMessages((prev) => [...prev, msg]);
-        // Trigger document update for agent messages (async, non-blocking)
-        if (msg.sender === 'agent') {
-            updateLiveDocument(msg).catch(err => console.warn('Document update error:', err));
-        }
     };
 
-    // ========================================================================
-    // Week 3: DCS Validation Function
-    // ========================================================================
-    const validateAndScoreResponse = useCallback(async (
-        response: string,
-        metaBlock: MetaBlock,
-        recentMessages: Message[],
-        senderModel: string
-    ): Promise<{ valid: boolean; message?: Message; reason?: string }> => {
+    // === Helper: Update Decided Context for UI ===
+    const updateDecidedContext = (question: string, hypothesis: string, summary: string, layer: number) => {
+        setDecidedContext(
+            `# [DECIDED CONTEXT]
+📍 Layer: ${layer}
+❓ Question: ${question}
+📝 Context: ${summary || '(None)'}
+🧪 Hypothesis: ${hypothesis}`
+        );
+    };
 
-        // L1 Validation
-        const validator = new L1Validator();
-        const l1Result = validator.validate(metaBlock);
-        if (!l1Result.valid) {
-            return { valid: false, reason: `Meta-Block検証失敗: ${l1Result.errors.join(', ')}` };
-        }
+    // === Helper: Call Orchestrator with fallback ===
+    const callOrchestrator = async (prompt: string, userContent: string): Promise<any> => {
+        const ORCHESTRATOR_MODELS = [
+            'google/gemini-2.0-flash-001',
+            'gemini-2.0-flash',
+            'gemini-1.5-flash',
+        ];
 
-        // Tree Node ID Validation (optional for now, since prompts don't enforce it yet)
-        const nodeIdMatch = response.match(/\[Node: ([\d.]+)\]/);
-        const treeNodeId = nodeIdMatch ? nodeIdMatch[1] : 'auto-generated';
+        const orchMessages: LLMMessage[] = [
+            { role: 'system', content: prompt },
+            { role: 'user', content: userContent }
+        ];
 
-        // DCS Calculation
-        const tempMessage: Message = {
-            id: Date.now().toString(),
-            sender: 'agent',
-            agentName: senderModel,
-            content: response,
-            timestamp: Date.now(),
-            metaBlock,
-            treeNodeId,
-            treeOperation: 'create',
-            nodeConfidence: metaBlock.confidence || 0.5
-        };
+        for (const model of ORCHESTRATOR_MODELS) {
+            try {
+                console.log(`🏛️ Orchestrator: Trying ${model}...`);
+                const response = await LLMService.chat(model, orchMessages, { max_tokens: 1000, temperature: 0.2 });
 
-        const dcs = DCSCalculator.calculate(tempMessage, recentMessages.slice(-10), []);
-
-        // DCS Threshold Checks
-        if (dcs.novelty < DEFAULT_DCS_THRESHOLDS.novelty) {
-            return {
-                valid: false,
-                reason: `新規性不足（${dcs.novelty.toFixed(2)} < ${DEFAULT_DCS_THRESHOLDS.novelty}）`
-            };
-        }
-
-        if (dcs.overall < DEFAULT_DCS_THRESHOLDS.overall) {
-            return {
-                valid: false,
-                reason: `DCS総合スコア不足（${dcs.overall.toFixed(2)} < ${DEFAULT_DCS_THRESHOLDS.overall}）`
-            };
-        }
-
-        // Success
-        tempMessage.dcsMetrics = dcs;
-        return { valid: true, message: tempMessage };
-    }, []);
-
-    // ========================================================================
-    // Week 4: Timeout Management
-    // ========================================================================
-    const chatWithTimeout = useCallback(async (
-        modelId: string,
-        apiMessages: LLMMessage[],
-        options: any
-    ): Promise<string> => {
-
-        const timeoutPromise = new Promise<never>((_, reject) => {
-            setTimeout(() => reject(new Error('TIMEOUT')), TIMEOUT_MS);
-        });
-
-        const chatPromise = LLMService.chat(modelId, apiMessages, options);
-
-        try {
-            return await Promise.race([chatPromise, timeoutPromise]);
-        } catch (error: any) {
-            if (error?.message === 'TIMEOUT') {
-                console.warn(`⏱️ Model ${modelId} timed out. Falling back to ${FALLBACK_MODEL}`);
-
-                // Fallback to fast model
-                return await LLMService.chat(FALLBACK_MODEL, apiMessages, { max_tokens: 200 });
+                // Parse JSON from response
+                const jsonMatch = response.match(/```json\n([\s\S]*?)\n```/) || response.match(/\{[\s\S]*\}/);
+                if (jsonMatch) {
+                    const jsonStr = jsonMatch[1] || jsonMatch[0];
+                    const parsed = JSON.parse(jsonStr);
+                    console.log(`✅ Orchestrator succeeded with ${model}`);
+                    return parsed;
+                }
+                // If no JSON found, try the raw response as JSON
+                return JSON.parse(response);
+            } catch (e) {
+                console.warn(`⚠️ Orchestrator failed with ${model}:`, e);
             }
-            throw error;
-        }
-    }, []);
-
-    // ========================================================================
-    // Week 4: Convergence Detection
-    // ========================================================================
-    const checkConvergence = useCallback((newDcs: number): boolean => {
-        const updated = [...dcsHistory, newDcs].slice(-CONVERGENCE_COUNT);
-        setDcsHistory(updated);
-
-        if (updated.length < CONVERGENCE_COUNT) return false;
-
-        // All recent turns below threshold → converged
-        const converged = updated.every(dcs => dcs < CONVERGENCE_THRESHOLD);
-
-        if (converged) {
-            console.log('🎯 Discussion converged. Low novelty detected for 3 consecutive turns.');
         }
 
-        return converged;
-    }, [dcsHistory]);
-
-    const assignRoles = (models: string[]): Record<string, AgentRole> => {
-        const assignments: Record<string, AgentRole> = {};
-        const count = models.length;
-
-        if (count === 0) return {};
-
-        const roles: AgentRole[] = ['thesis', 'antithesis', 'synthesis'];
-        models.forEach((modelId, index) => {
-            assignments[modelId] = roles[index % roles.length];
-        });
-        return assignments;
+        // Fallback: return minimal structure
+        console.error('❌ All Orchestrator models failed. Using fallback.');
+        return {
+            targetQuestion: userContent.substring(0, 100),
+            hypothesis: 'Needs investigation',
+            treeNode: { id: `${Date.now()}`, label: 'Fallback', children: [] },
+            summary: 'Orchestrator unavailable'
+        };
     };
+
+    // === Helper: Parse Agent Response ===
+    const parseAgentResponse = (response: string) => {
+        const critiqueMatch = response.match(/CRITIQUE:\s*([\s\S]*?)(?=IDEAS:|UPDATED_HYPOTHESIS:|$)/i);
+        const ideasMatch = response.match(/IDEAS:\s*([\s\S]*?)(?=UPDATED_HYPOTHESIS:|CRITIQUE:|$)/i);
+        const hypothesisMatch = response.match(/UPDATED_HYPOTHESIS:\s*([\s\S]*?)(?=CRITIQUE:|IDEAS:|$)/i);
+
+        return {
+            critique: critiqueMatch?.[1]?.trim() || '',
+            ideas: ideasMatch?.[1]?.trim() || response.substring(0, 200),
+            updatedHypothesis: hypothesisMatch?.[1]?.trim() || ''
+        };
+    };
+
+    // === Helper: Build Agent Prompt ===
+    const buildAgentPrompt = (roleName: string, originalTopic: string, question: string, hypothesis: string, contextSummary: string): string => {
+        return `You are ${roleName} (bottom-up ideation role).
+
+[ORIGINAL USER TOPIC]
+${originalTopic}
+
+[CONTEXT / PREREQUISITES]
+${contextSummary || '(None yet)'}
+
+[CURRENT TARGET QUESTION]
+${question}
+
+[CURRENT HYPOTHESIS]
+${hypothesis}
+
+[YOUR TASK]
+1. Consider the [ORIGINAL USER TOPIC] and [CONTEXT] to stay aligned.
+2. CRITIQUE the current hypothesis (1 sentence)
+3. BRAINSTORM 2-3 new ideas (bullet points)
+4. UPDATE the hypothesis based on your critique (1 sentence)
+
+[OUTPUT FORMAT]
+CRITIQUE: ...
+IDEAS:
+- ...
+- ...
+UPDATED_HYPOTHESIS: ...
+
+[CONSTRAINTS]
+- Max 300 characters total
+- Be specific and concrete`;
+    };
+
+    // ========================================================================
+    // Start / Stop / Clear
+    // ========================================================================
 
     const startDiscussion = (topic: string, models: string[]) => {
         if (!models || models.length === 0) {
@@ -199,73 +174,51 @@ export const useDiscussion = () => {
             return;
         }
 
-        // Reset state
+        // Reset all state
+        // Reset all state
         setMessages([]);
         setError(null);
         setFailedModels(new Set());
-
-        // Filter out any known bad models (though usually clean start)
-        const validModels = models;
-        setSelectedModelIds(validModels);
-
-        // Assign Roles
-        const newRoles = assignRoles(validModels);
-        setRoleAssignments(newRoles);
+        setUserTopic(topic); // Persist original topic
+        setContextSummary('');
+        setTargetQuestion('');
+        setDynamicHypothesis('');
+        setPeerIdeas([]);
+        setDecidedContext('');
+        setScratchpad('');
+        setLogicTreeNodes([]);
+        setCurrentTreeLayer(0);
+        setSelectedNodeId(null);
+        setSelectedModelIds(models);
 
         setIsDiscussing(true);
         shouldContinueRef.current = true;
         isProcessingRef.current = false;
+
+        // Root Node (Layer 0) - ID "1" as requested
+        // Truncate label for display if too long
+        let rootLabel = topic.split('\n')[0];
+        if (rootLabel.length > 40) rootLabel = rootLabel.substring(0, 40) + '...';
+
+        const rootNode: LogicTreeNode = {
+            id: '1',
+            label: rootLabel,
+            children: [],
+            status: 'selected'
+        };
+        setLogicTreeNodes([rootNode]);
+        setSelectedNodeId('1');
 
         addMessage({
             id: Date.now().toString(),
             sender: 'user',
             content: topic,
             timestamp: Date.now(),
-            treeNodeId: 'user-input',
+            treeNodeId: '1',
             treeOperation: 'create',
             nodeConfidence: 1.0
         });
     };
-
-    // Update Live Document with Documenter AI
-    const updateLiveDocument = useCallback(async (newMessage: Message) => {
-        // Only update for agent messages, not user messages
-        if (newMessage.sender !== 'agent') return;
-
-        setIsDocumentUpdating(true);
-
-        try {
-            // Import documenter prompt
-            const DOCUMENTER_PROMPT = await import('../prompts/documenterPrompt').then(m => m.default);
-
-            // Build context from all agent messages (using conclusions from meta-blocks)
-            const context = messages
-                .filter(m => m.sender === 'agent')
-                .map(m => `${m.agentName}: ${m.metaBlock?.metaBlock?.conclusion || m.content.substring(0, 100)}`)
-                .join('\n');
-
-            // Prepare prompt for documenter
-            const prompt: LLMMessage[] = [
-                { role: 'system', content: DOCUMENTER_PROMPT },
-                {
-                    role: 'user',
-                    content: `既存ドキュメント:\n${liveDocument || '(まだありません)'}\n\n新しい発言:\n${newMessage.agentName}: ${newMessage.content}\n\n全体コンテキスト:\n${context}\n\nドキュメントを更新してください。`
-                }
-            ];
-
-            // Call Documenter AI (use fast local model)
-            // Call Documenter AI (use robust model)
-            // Use gemini-1.5-flash if available (usually free/fast), otherwise use first selected model
-            const docModel = 'gemini-2.0-flash-001';
-            const updatedDoc = await LLMService.chat(docModel, prompt, { max_tokens: 1000, temperature: 0.3 });
-            setLiveDocument(updatedDoc);
-        } catch (error) {
-            console.warn('Document update failed:', error);
-            // Silently fail - don't interrupt the discussion
-        } finally {
-            setIsDocumentUpdating(false);
-        }
-    }, [messages, liveDocument]);
 
     const stopDiscussion = async () => {
         if (!isDiscussing) return;
@@ -273,110 +226,19 @@ export const useDiscussion = () => {
         shouldContinueRef.current = false;
         setIsDiscussing(false);
 
-        // Generate Summary with Fallback
-        // Compress history: use only conclusions from Meta-Blocks to reduce token usage
-        // LIMIT to last 10 messages to prevent token overflow
-        const historyText = messages
-            .filter(m => m.sender === 'agent')
-            .slice(-10) // Only use last 10 agent messages
-            .map(m => {
-                // Prefer Meta-Block conclusion, fallback to truncated content
-                const conclusion = m.metaBlock?.metaBlock?.conclusion || m.content.substring(0, 100);
-                return `${m.agentName}: ${conclusion}`;
-            })
-            .join('\n');
+        // Generate summary from decided context
+        const summaryContent = `Discussion concluded.\n\n${decidedContext}\n\nFinal Hypothesis: ${dynamicHypothesis}\n\nKey Ideas:\n${peerIdeas.slice(-5).map((idea, i) => `${i + 1}. ${idea}`).join('\n')}`;
 
         addMessage({
             id: Date.now().toString(),
             sender: 'agent',
             agentName: 'System',
-            content: 'Generating conclusion...',
+            content: `CONCLUSION:\n${summaryContent}`,
             timestamp: Date.now(),
-            treeNodeId: 'system',
+            treeNodeId: 'synthesis',
             treeOperation: 'validate',
-            nodeConfidence: 0.5
+            nodeConfidence: 0.9
         });
-
-        // Expanded Fallback Chain: Use selected models first, then diverse stable defaults
-        const defaultStableModels = [
-            'gemini-2.0-flash-001',
-            'llama-3.1-8b-instant',
-            'llama-3.3-70b-versatile',
-            'deepseek-r1-distill-llama-70b',
-            'mistral-large-latest',
-            'claude-3-5-sonnet-latest'
-        ];
-
-        // Create unique list: Selected models -> Defaults
-        const summaryModels = Array.from(new Set([
-            ...selectedModelIds,
-            ...defaultStableModels
-        ]));
-
-        let summary = '';
-        for (const model of summaryModels) {
-            if (failedModels.has(model)) continue;
-
-            console.log(`Attempting summary with ${model}...`);
-            const summaryPrompts = [
-                { role: 'system', content: 'You are an expert summarizer. Summarize the following multi-agent discussion into a clear, actionable conclusion for the user. Base your summary ONLY on the provided discussion thread.' },
-                { role: 'user', content: historyText }
-            ] as LLMMessage[];
-
-            try {
-
-                // Reduced max_tokens to prevent rate limit errors (was 500)
-                summary = await LLMService.chat(model, summaryPrompts, { max_tokens: 300, temperature: 0.7 });
-                break; // Success
-            } catch (e: any) {
-                console.warn(`Summary failed with ${model}:`, e);
-
-                // Handle rate limit errors with retry
-                if (e?.message?.includes('rate_limit_exceeded')) {
-                    const waitMatch = e.message.match(/try again in ([\d.]+)s/);
-                    if (waitMatch) {
-                        const waitTime = parseFloat(waitMatch[1]);
-                        console.log(`Rate limited. Waiting ${waitTime + 1}s before retry...`);
-                        await new Promise(resolve => setTimeout(resolve, (waitTime + 1) * 1000));
-
-                        // Retry same model after waiting
-                        try {
-                            console.log(`Retrying summary with ${model}...`);
-                            summary = await LLMService.chat(model, summaryPrompts, { max_tokens: 300, temperature: 0.7 });
-                            break; // Success on retry
-                        } catch (retryError) {
-                            console.warn(`Retry failed with ${model}:`, retryError);
-                            // Continue to next model
-                        }
-                    }
-                }
-                // Continue to next model
-            }
-        }
-
-        if (summary) {
-            addMessage({
-                id: Date.now().toString(),
-                sender: 'agent',
-                agentName: 'System',
-                content: `CONCLUSION:\n${summary}`,
-                timestamp: Date.now(),
-                treeNodeId: 'synthesis',
-                treeOperation: 'validate',
-                nodeConfidence: 0.9
-            });
-        } else {
-            addMessage({
-                id: Date.now().toString(),
-                sender: 'agent',
-                agentName: 'System',
-                content: 'Failed to generate conclusion.',
-                timestamp: Date.now(),
-                treeNodeId: 'system-error',
-                treeOperation: 'validate',
-                nodeConfidence: 0
-            });
-        }
     };
 
     const clearHistory = () => {
@@ -384,180 +246,310 @@ export const useDiscussion = () => {
         setError(null);
         setIsDiscussing(false);
         setFailedModels(new Set());
+        setUserTopic(''); // Reset original topic
+        setContextSummary('');
+        setTargetQuestion('');
+        setDynamicHypothesis('');
+        setPeerIdeas([]);
+        setDecidedContext('');
+        setScratchpad('');
+        setLogicTreeNodes([]);
+        setCurrentTreeLayer(0);
+        setSelectedNodeId(null);
         shouldContinueRef.current = false;
     };
 
     // ========================================================================
-    // Helper function to trigger next model turn
+    // Logic Tree Loop: Core Discussion Engine
     // ========================================================================
 
-    const nextTurn = useCallback(async () => {
-        if (!shouldContinueRef.current || isProcessingRef.current || selectedModelIds.length === 0) return;
+    const AVAILABLE_ROLES = [
+        'Information & Analysis',
+        'Critical Reasoning',
+        'Creative & Holistic',
+        'Strategic Planning',
+        'Risk & Ethics',
+        'Implementation Detail'
+    ];
 
+    const nextTurn = useCallback(async () => {
+        if (!shouldContinueRef.current || isProcessingRef.current) return;
         isProcessingRef.current = true;
 
-        // Phase 5: Parallel Execution Mode
-        // Filter out failed models first
-        const availableModels = selectedModelIds.filter(id => !failedModels.has(id));
+        const activeModels = selectedModelIds.length > 0
+            ? selectedModelIds : ['google/gemini-2.0-flash-001'];
 
-        if (availableModels.length === 0) {
-            addMessage({
-                id: Date.now().toString(),
-                sender: 'agent',
-                agentName: 'System',
-                content: `🚨 All models failed. Stopping discussion.`,
-                timestamp: Date.now(),
-                treeNodeId: 'system-error',
-                treeOperation: 'validate',
-                nodeConfidence: 0
-            });
-            setIsDiscussing(false);
-            shouldContinueRef.current = false;
-            isProcessingRef.current = false;
-            return;
-        }
+        try {
+            // ================================================================
+            // STEP 1: Orchestrator Defines Question (first turn only)
+            // ================================================================
+            let currentQuestion = targetQuestion;
+            let currentHypothesis = dynamicHypothesis;
+            let layer = currentTreeLayer;
 
-        // Common prompt preparation
-        // Construct conversation history for the API (last 5 messages)
-        const recentMessages = messages.slice(-5);
+            if (!currentQuestion) {
+                const userTopic = messages.find(m => m.sender === 'user')?.content || '';
 
-        // Execute all models in parallel
-        const promises = availableModels.map(async (activeModelId) => {
-            if (!shouldContinueRef.current) return;
-
-            const role = roleAssignments[activeModelId] || 'thesis';
-
-            // Phase 5: Lightweight Parallel Mode
-            // Override complex prompt with simple instruction
-            const simpleSystemPrompt = `You are a participant in a discussion. Role: ${role}.
-Goal: Provide a novel, meaningful perspective.
-Constraint: Keep it concise (2-4 sentences). Do NOT use JSON.`;
-
-            const languageInstruction = selectedLanguage === 'ja'
-                ? '\nAnswer in Japanese.'
-                : '\nAnswer in English.';
-            const finalPrompt = simpleSystemPrompt + languageInstruction;
-
-            const apiMessages: LLMMessage[] = [
-                { role: 'system', content: finalPrompt },
-                ...recentMessages.map(m => {
-                    let content = m.content;
-                    if (m.sender === 'agent' && m.metaBlock?.metaBlock?.conclusion) {
-                        content = m.metaBlock.metaBlock.conclusion;
-                    }
-                    const truncated = content.length > 200 ? content.substring(0, 200) + '...' : content;
-
-                    return {
-                        role: m.sender === 'user' ? 'user' : 'assistant',
-                        content: m.sender === 'agent' ? `${m.agentName}: ${truncated}` : truncated,
-                    } as LLMMessage;
-                })
-            ];
-
-            // Unique loading ID for this model
-            const loadingMsgId = `loading-${activeModelId}-${Date.now()}`;
-
-            try {
                 addMessage({
-                    id: loadingMsgId,
+                    id: `orch-define-${Date.now()}`,
                     sender: 'agent',
-                    agentName: `${role.toUpperCase()} (${activeModelId})`,
-                    content: '⏳ Thinking...',
+                    agentName: '🏛️ Orchestrator',
+                    content: '問題を定義中...',
                     timestamp: Date.now(),
-                    treeNodeId: 'loading',
-                    treeOperation: 'validate',
+                    treeNodeId: 'orchestrator-define',
+                    treeOperation: 'create',
+                    nodeConfidence: 0.9
+                });
+
+                setIsDocumentUpdating(true);
+                const defineResult = await callOrchestrator(
+                    ORCHESTRATOR_DEFINE_PROMPT,
+                    `ユーザーの議題: ${userTopic}`
+                );
+
+                currentQuestion = defineResult.targetQuestion || userTopic;
+                currentHypothesis = defineResult.hypothesis || 'Needs investigation';
+                const summary = defineResult.contextSummary || '';
+
+                setTargetQuestion(currentQuestion);
+                setDynamicHypothesis(currentHypothesis);
+                setContextSummary(summary);
+                setCurrentTreeLayer(layer);
+                updateDecidedContext(currentQuestion, currentHypothesis, summary, layer);
+
+                if (defineResult.treeNode) {
+                    setLogicTreeNodes(prev => {
+                        const index = prev.findIndex(n => n.id === defineResult.treeNode.id);
+                        if (index !== -1) {
+                            // Update existing node (e.g., replace placeholder root with defined problem)
+                            const newNodes = [...prev];
+                            newNodes[index] = { ...newNodes[index], ...defineResult.treeNode };
+                            return newNodes;
+                        }
+                        return [...prev, defineResult.treeNode];
+                    });
+                }
+
+                // Update the "defining" message with actual content
+                setMessages(prev => prev.map(m =>
+                    m.id === `orch-define-${Date.now()}`
+                        ? { ...m, content: `📌 問い: ${currentQuestion}\n🧪 仮説: ${currentHypothesis}` }
+                        : m
+                ));
+
+                addMessage({
+                    id: Date.now().toString(),
+                    sender: 'agent',
+                    agentName: '🏛️ Orchestrator',
+                    content: `📌 問い: ${currentQuestion}\n📝 前提: ${summary}\n🧪 仮説: ${currentHypothesis}`,
+                    timestamp: Date.now(),
+                    treeNodeId: 'orchestrator-define',
+                    treeOperation: 'create',
+                    nodeConfidence: 0.9
+                });
+                setIsDocumentUpdating(false);
+            }
+
+            // ================================================================
+            // STEP 2: Agents Take Turns (Sequential, Bottom-Up)
+            // ================================================================
+            const roundIdeas: string[] = [];
+
+            for (let i = 0; i < activeModels.length; i++) {
+                const modelId = activeModels[i];
+                if (!shouldContinueRef.current) break;
+                if (failedModels.has(modelId)) {
+                    console.log(`Skipping failed model: ${modelId}`);
+                    continue;
+                }
+
+                const roleName = AVAILABLE_ROLES[i % AVAILABLE_ROLES.length];
+                const displayName = `${modelId.split('/').pop()?.split(':')[0] || modelId} (${roleName})`;
+
+                // Loading indicator
+                const loadingId = `loading-${modelId}-${Date.now()}`;
+                addMessage({
+                    id: loadingId,
+                    sender: 'agent',
+                    agentName: displayName,
+                    content: '💭 Thinking...',
+                    timestamp: Date.now(),
+                    treeNodeId: 'thinking',
+                    treeOperation: 'create',
                     nodeConfidence: 0
                 });
 
-                // Increased max_tokens for better quality
-                const response = await chatWithTimeout(activeModelId, apiMessages, { max_tokens: 500, temperature: 0.8 });
+                // Build agent prompt with current variables
+                const prompt = buildAgentPrompt(
+                    roleName,
+                    userTopic || currentQuestion, // Pass original topic
+                    currentQuestion,
+                    currentHypothesis,
+                    contextSummary // Use fixed context summary instead of peer ideas
+                );
 
-                // Remove loading message
-                setMessages(prev => prev.filter(m => m.id !== loadingMsgId));
+                try {
+                    const response = await LLMService.chat(modelId, [
+                        { role: 'system', content: prompt }
+                    ], { max_tokens: 300, temperature: 0.7 });
 
-                if (shouldContinueRef.current) {
-                    // Bypass MetaBlockParser and Validator
-                    // Calculate simple novelty
-                    let maxSimilarity = 0;
-                    messages.slice(-5).forEach(m => {
-                        const sim = similarityChecker.current.cosineSimilarity(response, m.content);
-                        if (sim > maxSimilarity) maxSimilarity = sim;
-                    });
-                    const noveltyScore = 1 - maxSimilarity;
+                    // Parse agent response
+                    const parsed = parseAgentResponse(response);
 
+                    // Update hypothesis chain (each agent builds on the previous)
+                    if (parsed.updatedHypothesis) {
+                        currentHypothesis = parsed.updatedHypothesis;
+                        setDynamicHypothesis(currentHypothesis);
+                    }
+
+                    // Accumulate ideas
+                    const ideaSummary = parsed.ideas || response.substring(0, 150);
+                    roundIdeas.push(ideaSummary);
+
+                    // Update scratchpad for UI
+                    setScratchpad(prev =>
+                        prev + `\n\n**🤖 ${displayName}:**\n${response.substring(0, 300)}`
+                    );
+
+                    // Update decided context with latest hypothesis
+                    updateDecidedContext(currentQuestion, currentHypothesis, contextSummary, layer);
+
+                    // Remove loading, add real message
+                    setMessages(prev => prev.filter(m => m.id !== loadingId));
                     addMessage({
-                        id: Date.now().toString() + Math.random(),
+                        id: Date.now().toString(),
                         sender: 'agent',
-                        agentName: `${role.toUpperCase()} (${activeModelId})`,
+                        agentName: displayName,
                         content: response,
                         timestamp: Date.now(),
-                        treeNodeId: 'rapid-response',
-                        treeOperation: 'create',
-                        nodeConfidence: 0.8, // Default high confidence
-                        dcsMetrics: {
-                            novelty: noveltyScore,
-                            logicalDensity: 0.5, // Default for fast mode
-                            structuralProgress: 0.5, // Default for fast mode
-                            overall: (noveltyScore + 0.5 + 0.5) / 3
-                        }
+                        treeNodeId: `node-${Date.now()}`,
+                        treeOperation: 'expand',
+                        nodeConfidence: 0.7
                     });
+
+                } catch (agentError) {
+                    console.warn(`⚠️ Agent ${displayName} failed. Removing from rotation.`, agentError);
+                    setMessages(prev => prev.filter(m => m.id !== loadingId));
+                    addMessage({
+                        id: Date.now().toString(),
+                        sender: 'agent',
+                        agentName: 'System',
+                        content: `⚠️ ${displayName} failed and has been removed.`,
+                        timestamp: Date.now(),
+                        treeNodeId: 'error',
+                        treeOperation: 'validate',
+                        nodeConfidence: 0
+                    });
+                    setFailedModels(prev => new Set(prev).add(modelId));
+                    continue;
                 }
-            } catch (e: any) {
-                console.error(`Error from ${activeModelId}:`, e);
-
-                // Only blacklist on fatal errors (Auth failed, Model not found)
-                // Allow transient errors (Rate limits, timeouts, empty responses) to retry next turn
-                const errorMessage = e?.message || '';
-                const isFatal = errorMessage.includes('401') ||
-                    errorMessage.includes('404') ||
-                    errorMessage.includes('API Key is missing');
-
-                if (isFatal) {
-                    console.warn(`Blocklisting ${activeModelId} due to fatal error.`);
-                    setFailedModels((prev: Set<string>) => new Set(prev).add(activeModelId));
-                } else {
-                    console.warn(`Transient error from ${activeModelId}, will retry next turn.`);
-                }
-
-                // Remove loading message if error
-                setMessages(prev => prev.filter(m => m.id !== loadingMsgId));
             }
-        });
 
-        await Promise.all(promises);
+            // ================================================================
+            // STEP 3: Orchestrator Integrates & Sets Next Question
+            // ================================================================
+            if (!shouldContinueRef.current) {
+                isProcessingRef.current = false;
+                return;
+            }
+
+            setIsDocumentUpdating(true);
+
+            const integrationInput = JSON.stringify({
+                originalTopic: userTopic, // Pass to Orchestrator
+                currentQuestion: currentQuestion,
+                currentHypothesis: currentHypothesis,
+                agentIdeas: roundIdeas.map((idea, i) => `Agent ${i + 1}: ${idea}`).join('\n')
+            });
+
+            const orchResult = await callOrchestrator(
+                ORCHESTRATOR_INTEGRATE_PROMPT,
+                integrationInput
+            );
+
+            // Update state for next round
+            const nextQuestion = orchResult.targetQuestion || currentQuestion;
+            const nextHypothesis = orchResult.hypothesis || currentHypothesis;
+            const nextContextSummary = orchResult.contextSummary || contextSummary;
+            const nextLayer = layer + 1;
+
+            setTargetQuestion(nextQuestion);
+            setDynamicHypothesis(nextHypothesis);
+            setContextSummary(nextContextSummary);
+            setPeerIdeas(prev => [...prev, ...roundIdeas]); // Keep history of all ideas (for display/logging if needed)
+            setScratchpad(''); // Wipe scratchpad for next round
+            setCurrentTreeLayer(nextLayer);
+            updateDecidedContext(nextQuestion, nextHypothesis, nextContextSummary, nextLayer);
+
+            // === NEW: Selection Logic ===
+            // 1. Add all decomposed options to the tree
+            if (orchResult.options && Array.isArray(orchResult.options)) {
+                // Generate IDs in Layer-Index format (e.g. "1-0", "2-1")
+                // Parent is the selected node from the previous layer
+                const newNodes: LogicTreeNode[] = orchResult.options.map((opt: any, index: number) => ({
+                    id: `${nextLayer}-${index}`,
+                    label: opt.label,
+                    parentId: selectedNodeId || '1', // Default to root if null (shouldn't happen after startDiscussion)
+                    children: [],
+                    status: index === orchResult.selectedOptionIndex ? 'selected' : 'discarded',
+                    score: {
+                        impact: opt.impact,
+                        feasibility: opt.feasibility,
+                        reason: opt.reason
+                    }
+                }));
+                setLogicTreeNodes(prev => {
+                    const existingIds = new Set(prev.map(n => n.id));
+                    const uniqueNewNodes = newNodes.filter(n => !existingIds.has(n.id));
+                    return [...prev, ...uniqueNewNodes];
+                });
+
+                // Update selected node for next round
+                const winnerNode = newNodes[orchResult.selectedOptionIndex];
+                if (winnerNode) {
+                    setSelectedNodeId(winnerNode.id);
+                }
+            } else if (orchResult.treeNode) {
+                // Fallback for old format or if options missing
+                setLogicTreeNodes(prev => {
+                    if (prev.some(n => n.id === orchResult.treeNode.id)) return prev;
+                    return [...prev, orchResult.treeNode];
+                });
+            }
+
+            // Show orchestrator integration message
+            const orchSummary = orchResult.summary || `Layer ${nextLayer}: ${nextQuestion}`;
+            addMessage({
+                id: Date.now().toString(),
+                sender: 'agent',
+                agentName: '🏛️ Orchestrator',
+                content: `📋 **Selection Logic Executed**\nSelected: ${orchResult.options?.[orchResult.selectedOptionIndex]?.label || 'Unknown'}\nTarget: ${nextQuestion}\nSummary: ${orchSummary}`,
+                timestamp: Date.now(),
+                treeNodeId: `orch-${nextLayer}`,
+                treeOperation: 'create',
+                nodeConfidence: 0.9
+            });
+
+            setIsDocumentUpdating(false);
+
+        } catch (e) {
+            console.error('Global error in Logic Tree Loop:', e);
+            setIsDocumentUpdating(false);
+        }
 
         isProcessingRef.current = false;
-
-        // Parallel mode doesn't use setCurrentModelIndex mechanism anymore
-
-    }, [messages, selectedModelIds, failedModels, roleAssignments]);
+    }, [messages, targetQuestion, dynamicHypothesis, peerIdeas, currentTreeLayer]);
 
     // Effect to trigger next turn
     useEffect(() => {
         let timeoutId: ReturnType<typeof setTimeout>;
         if (isDiscussing && !isProcessingRef.current) {
-            // Slower pace for better readability and to avoid rate limits
             timeoutId = setTimeout(() => {
                 nextTurn();
             }, 2000);
         }
         return () => clearTimeout(timeoutId);
-    }, [isDiscussing, nextTurn]); // Removed isProcessingRef from deps to avoid double-fire, handled by ref check inside nextTurn
-
-    // Phase 4: Logic Tree Integration
-    const [discussionTree, setDiscussionTree] = useState<DiscussionTree | null>(null);
-    const [treeMode, setTreeMode] = useState(false); // false = summary, true = tree
-    const similarityChecker = useRef(new SimilarityChecker());
-
-    // Build tree whenever messages change
-    useEffect(() => {
-        if (messages.length > 0) {
-            const tree = buildTreeFromMessages(messages, similarityChecker.current);
-            setDiscussionTree(tree);
-        } else {
-            setDiscussionTree(null);
-        }
-    }, [messages]);
+    }, [isDiscussing, nextTurn]);
 
     return {
         messages,
@@ -571,14 +563,16 @@ Constraint: Keep it concise (2-4 sentences). Do NOT use JSON.`;
         setSelectedDomain,
         selectedLanguage,
         setSelectedLanguage,
-        // Live Document exports
-        liveDocument,
+        // New context variables
+        targetQuestion,
+        dynamicHypothesis,
+        contextSummary,
+        decidedContext,
+        scratchpad,
         isDocumentUpdating,
         showDocumentPanel,
         setShowDocumentPanel,
-        // Tree exports
-        discussionTree,
-        treeMode,
-        setTreeMode,
+        logicTreeNodes,
+        currentTreeLayer,
     };
 };

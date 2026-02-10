@@ -1,5 +1,3 @@
-import { Ollama } from 'ollama/browser';
-
 // Interfaces
 export interface LLMMessage {
     role: 'system' | 'user' | 'assistant';
@@ -9,48 +7,76 @@ export interface LLMMessage {
 export interface LLMModel {
     id: string;
     name: string;
-    provider: 'ollama' | 'google' | 'groq' | 'mistral' | 'deepseek' | 'anthropic' | 'cohere';
+    provider: 'ollama' | 'google' | 'groq' | 'mistral' | 'deepseek' | 'anthropic' | 'cohere' | 'openrouter';
 }
 
+import { Ollama } from 'ollama/browser'; // Use browser build if available or just fetch manually to avoid node dependencies in browser
+
 // Environment Variables
-const GOOGLE_API_KEY = import.meta.env.VITE_GOOGLE_API_KEY || '';
+const GOOGLE_KEYS = [
+    import.meta.env.VITE_GOOGLE_API_KEY,
+    import.meta.env.VITE_GOOGLE_API_KEY_2,
+    import.meta.env.VITE_GOOGLE_API_KEY_3,
+    import.meta.env.VITE_GOOGLE_API_KEY_4,
+    import.meta.env.VITE_GOOGLE_API_KEY_5
+].filter(Boolean);
+let currentGoogleKeyIndex = 0;
 const GROQ_API_KEY = import.meta.env.VITE_GROQ_API_KEY || '';
 const MISTRAL_API_KEY = import.meta.env.VITE_MISTRAL_API_KEY || '';
 const DEEPSEEK_API_KEY = import.meta.env.VITE_DEEPSEEK_API_KEY || '';
 const ANTHROPIC_API_KEY = import.meta.env.VITE_ANTHROPIC_API_KEY || '';
 const COHERE_API_KEY = import.meta.env.VITE_COHERE_API_KEY || '';
+const OPENROUTER_KEYS = [
+    import.meta.env.VITE_OPENROUTER_API_KEY,
+    import.meta.env.VITE_OPENROUTER_API_KEY_2,
+    import.meta.env.VITE_OPENROUTER_API_KEY_3
+].filter(Boolean);
+
+const OLLAMA_HOST = import.meta.env.VITE_OLLAMA_HOST || 'http://127.0.0.1:11434';
 
 // Ollama Instance
-const ollama = new Ollama({ host: 'http://127.0.0.1:11434' });
-
+const ollama = new Ollama({ host: OLLAMA_HOST });
 
 // Stable model whitelist (only reliable, production-ready models)
 const STABLE_MODELS = {
-    ollama: [], // User must manually add pulled models
+    // ollama: [], // User must manually add pulled models
     google: ['gemini-2.0-flash-001', 'gemini-2.0-pro-exp-02-05'], // Stable Gemini models
     groq: ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant'], // Stable Llama models
     deepseek: ['deepseek-chat'], // Stable DeepSeek model
     mistral: ['mistral-large-latest'], // Stable Mistral model
     anthropic: ['claude-3-5-sonnet-latest'], // Stable Claude model
-    cohere: ['command-r-plus'] // Stable Cohere model
+    cohere: ['command-r-plus'], // Stable Cohere model
+    openrouter: [
+        'meta-llama/llama-3.3-70b-instruct:free', // Agent 1 (Intelligence)
+        'tngtech/deepseek-r1t2-chimera:free', // Agent 2 (Reasoning)
+        'openai/gpt-oss-120b:free', // Agent 3 (Diversity)
+        'openrouter/free', // Fallback / Auto Selection
+
+        // New Models (Phase 11)
+        'google/gemma-3-27b-it:free',
+        'openai/gpt-oss-20b:free'
+    ]
 };
+
+let currentRouterKeyIndex = 0;
 
 export class LLMService {
     static async getModels(): Promise<LLMModel[]> {
         const models: LLMModel[] = [];
 
-        // 1. Ollama (Local)
+        // 1. Ollama (Local/Cloud)
         try {
             const ollamaList = await ollama.list();
             ollamaList.models.forEach(m => {
-                models.push({ id: m.name, name: `[Local] ${m.name}`, provider: 'ollama' });
+                // Prefix with 'ollama:' to ensure correct routing (avoid OpenRouter confusion)
+                models.push({ id: `ollama:${m.name}`, name: `[Ollama] ${m.name}`, provider: 'ollama' });
             });
         } catch (e) {
-            console.warn('Ollama not reachable');
+            console.warn('Ollama not reachable at ' + OLLAMA_HOST);
         }
 
         // 2. Google Gemini - Fetch available models dynamically
-        if (GOOGLE_API_KEY) {
+        if (GOOGLE_KEYS.length > 0) {
             try {
                 const geminiModels = await this.getGeminiModels();
                 // Filter to only stable models
@@ -107,17 +133,44 @@ export class LLMService {
             });
         }
 
+        // 8. OpenRouter - Free Models
+        if (OPENROUTER_KEYS.length > 0) {
+            STABLE_MODELS.openrouter.forEach(id => {
+                // Shorten display names for UI
+                let displayName = id.split('/').pop()?.replace(':free', '') || id;
+                if (id.includes('llama-3.3-70b')) displayName = 'Llama 3.3 70B (Free)';
+                else if (id.includes('deepseek-r1')) displayName = 'DeepSeek R1 (Free)';
+                else if (id.includes('gemini-2.0-flash-lite')) displayName = 'Gemini 2.0 Flash Lite (Free)';
+                else if (id.includes('gemma-3-27b')) displayName = 'Gemma 3 27B (Free)';
+                else if (id.includes('gpt-oss-20b')) displayName = 'GPT OSS 20B (Free)';
+                else if (id.includes('trinity-large')) displayName = 'Trinity Large (Free)';
+                else if (id.includes('openrouter/free')) displayName = 'OpenRouter Auto (Free)';
+                else if (id.includes('gemini-2.0-pro')) displayName = 'Gemini 2.0 Pro (Free)';
+
+                models.push({ id, name: `[OpenRouter] ${displayName}`, provider: 'openrouter' as any });
+            });
+        }
+
         return models;
     }
 
     static async chat(modelId: string, messages: LLMMessage[], options?: { max_tokens?: number; temperature?: number }): Promise<string> {
-        let provider = 'ollama';
-        if (modelId.startsWith('gemini')) provider = 'google';
+        let provider = '';
+
+        // Prioritize explicit provider prefixes
+        if (modelId.startsWith('ollama:')) {
+            provider = 'ollama';
+        }
+        else if (modelId.includes('/') || modelId.endsWith(':free') || modelId === 'openrouter/free') {
+            provider = 'openrouter';
+        }
+        else if (modelId.startsWith('gemini')) provider = 'google';
         else if (['llama-3.3-70b-versatile', 'llama-3.1-8b-instant'].includes(modelId)) provider = 'groq';
         else if (modelId.startsWith('deepseek')) provider = 'deepseek';
         else if (modelId.startsWith('mistral')) provider = 'mistral';
         else if (modelId.startsWith('claude')) provider = 'anthropic';
         else if (modelId.startsWith('command')) provider = 'cohere';
+        else if (!modelId.includes('/')) provider = 'ollama'; // Fallback for legacy/other local names
 
         switch (provider) {
             case 'google': return this.chatGoogle(modelId, messages, options);
@@ -126,79 +179,182 @@ export class LLMService {
             case 'mistral': return this.chatMistral(modelId, messages, options);
             case 'anthropic': return this.chatAnthropic(modelId, messages, options);
             case 'cohere': return this.chatCohere(modelId, messages, options);
-            case 'ollama': default: return this.chatOllama(modelId, messages, options);
+            case 'openrouter': return this.chatOpenRouter(modelId, messages, options);
+            case 'ollama': return this.chatOllama(modelId, messages, options);
+            default: throw new Error(`Unknown provider or model: ${modelId}`);
         }
     }
 
-    // Helper to fetch available Gemini models from API
-    private static async getGeminiModels(): Promise<LLMModel[]> {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${GOOGLE_API_KEY}`;
-        const response = await fetch(url);
-
-        if (!response.ok) {
-            throw new Error(`Failed to fetch Gemini models: ${response.status}`);
+    static async checkModelStatus(modelId: string): Promise<boolean> {
+        // Skip check for Ollama models as requested
+        if (modelId.startsWith('ollama:') || !modelId.includes('/')) {
+            return true;
         }
 
-        const data = await response.json();
-        const models: LLMModel[] = [];
+        try {
+            // Send a tiny request to check availability
+            await this.chat(modelId, [{ role: 'user', content: 'hi' }], { max_tokens: 1 });
+            return true;
+        } catch (e) {
+            console.warn(`Health Check Failed for ${modelId}:`, e);
+            return false;
+        }
+    }
 
-        // Filter models that support generateContent
-        for (const model of data.models || []) {
-            const supportedMethods = model.supportedGenerationMethods || [];
-            if (supportedMethods.includes('generateContent')) {
-                // Extract model name from 'models/gemini-...' format
-                const modelId = model.name.replace('models/', '');
-                const displayName = model.displayName || modelId;
-                models.push({
-                    id: modelId,
-                    name: `[Google] ${displayName}`,
-                    provider: 'google'
+    static async chatOpenRouter(model: string, messages: LLMMessage[], options?: { max_tokens?: number; temperature?: number }): Promise<string> {
+        let lastError: any;
+
+        // Try each key at most once in a sequence if failures occur
+        for (let attempt = 0; attempt < OPENROUTER_KEYS.length; attempt++) {
+            const currentKey = OPENROUTER_KEYS[currentRouterKeyIndex];
+
+            try {
+                const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+                    method: "POST",
+                    headers: {
+                        "Authorization": `Bearer ${currentKey}`,
+                        "Content-Type": "application/json",
+                        "HTTP-Referer": "http://localhost:5173",
+                        "X-Title": "AI-Consilium"
+                    },
+                    body: JSON.stringify({
+                        model,
+                        messages,
+                        temperature: options?.temperature || 0.7,
+                        max_tokens: options?.max_tokens
+                    })
                 });
+
+                if (!response.ok) {
+                    // Check for rate limit (429) or payment issue (402)
+                    if (response.status === 429 || response.status === 402) {
+                        console.warn(`OpenRouter Key ${currentRouterKeyIndex + 1} exhausted/rate-limited (${response.status}). Switching to next key...`);
+                        currentRouterKeyIndex = (currentRouterKeyIndex + 1) % OPENROUTER_KEYS.length;
+                        continue; // Retry with new key
+                    }
+
+                    const errorText = await response.text();
+                    throw new Error(`OpenRouter API Error: ${errorText}`);
+                }
+
+                const data = await response.json();
+                return data.choices[0]?.message?.content || "";
+
+            } catch (e: any) {
+                lastError = e;
+                // If the error was explicitly thrown above (non-switchable), rethrow it.
+                // We only continue the loop if we explicitly decided to switch keys (via 'continue').
+                // Wait, 'continue' skips the catch block? No, continue is inside try?
+                // Actually 'continue' is not allowed inside a try block to control the loop?
+                // It IS allowed if the loop is outside.
+
+                // Let's refactor to be clearer. 'continue' inside 'try' works in JS/TS.
+                // However, if we threw an error, we land in catch.
+                // So the logic above: 
+                // if 429/402 -> update index -> continue. This works and skips catch.
+                // if other error -> throw -> catch -> rethrow.
+
+                // What if fetch fails (network)?
+                // We might want to switch keys on network failure? Probably not, connection issue is likely global.
+                // So we assume valid failure unless handled above.
+                if (!e.message.includes("OpenRouter API Error") && !e.message.includes("exhausted")) {
+                    // Network checks?
+                    // For now, let's keep it simple: only rotating on 429/402 response status which is handled in the try block.
+                    throw e;
+                }
+                throw e; // Rethrow strict API errors
             }
         }
 
-        return models;
+        throw lastError || new Error("All OpenRouter keys failed.");
+    }
+
+    // ... other methods ...
+
+    // Helper to fetch available Gemini models from API
+    private static async getGeminiModels(): Promise<LLMModel[]> {
+        let lastError: any;
+
+        for (let attempt = 0; attempt < GOOGLE_KEYS.length; attempt++) {
+            const currentKey = GOOGLE_KEYS[currentGoogleKeyIndex];
+            try {
+                const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${currentKey}`;
+                const response = await fetch(url);
+
+                if (!response.ok) {
+                    if (response.status === 429 || response.status === 403) {
+                        console.warn(`Google Key ${currentGoogleKeyIndex + 1} exhausted (${response.status}). Switching...`);
+                        currentGoogleKeyIndex = (currentGoogleKeyIndex + 1) % GOOGLE_KEYS.length;
+                        continue;
+                    }
+                    throw new Error(`Failed to fetch Gemini models: ${response.status}`);
+                }
+
+                const data = await response.json();
+                const models: LLMModel[] = [];
+
+                // Filter models that support generateContent
+                for (const model of data.models || []) {
+                    const supportedMethods = model.supportedGenerationMethods || [];
+                    if (supportedMethods.includes('generateContent')) {
+                        // Extract model name from 'models/gemini-...' format
+                        const modelId = model.name.replace('models/', '');
+                        const displayName = model.displayName || modelId;
+                        models.push({
+                            id: modelId,
+                            name: `[Google] ${displayName}`,
+                            provider: 'google'
+                        });
+                    }
+                }
+                return models;
+
+            } catch (e: any) {
+                lastError = e;
+                if (!e.message.includes('Failed to fetch') && !e.message.includes('exhausted')) {
+                    throw e;
+                }
+            }
+        }
+        throw lastError || new Error("All Google keys failed to fetch models.");
     }
 
     // --- Private Implementations ---
 
     private static async chatOllama(model: string, messages: LLMMessage[], options?: { max_tokens?: number; temperature?: number }): Promise<string> {
-        console.log(`[Ollama] Sending request to ${model}...`);
-
-        // Reduce token limit for faster generation (1024 instead of 4096)
-        const numPredict = options?.max_tokens ? Math.min(options.max_tokens * 2, 1024) : 1024;
-        const TIMEOUT_MS = 30000; // 30 seconds timeout for reasoning models
-
-        // Create the Ollama request promise
-        const ollamaPromise = ollama.chat({
-            model: model,
-            messages: messages,
-            stream: false,
-            options: {
-                num_predict: numPredict,
-                temperature: options?.temperature ?? 0.7
-            }
-        }).then(res => {
-            console.log(`[Ollama] Response received from ${model}`);
-            return res.message.content;
-        });
-
-        // Create timeout promise
-        const timeoutPromise = new Promise<string>((_, reject) => {
-            setTimeout(() => {
-                reject(new Error(`[Ollama] ${model} timed out after ${TIMEOUT_MS / 1000} seconds`));
-            }, TIMEOUT_MS);
-        });
-
-        // Race between response and timeout
-        return Promise.race([ollamaPromise, timeoutPromise]);
+        try {
+            // Remove 'ollama:' prefix if present
+            const actualModel = model.replace('ollama:', '');
+            const response = await ollama.chat({
+                model: actualModel,
+                messages: messages,
+                options: {
+                    num_predict: options?.max_tokens,
+                    temperature: options?.temperature,
+                },
+                keep_alive: -1 // Keep model loaded in memory indefinitely to avoid reload delays
+            });
+            return response.message.content;
+        } catch (e) {
+            console.error('Ollama Chat Error:', e);
+            throw e;
+        }
     }
 
     private static async chatGoogle(model: string, messages: LLMMessage[], options?: { max_tokens?: number; temperature?: number }): Promise<string> {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${GOOGLE_API_KEY}`;
+        let lastError: any;
 
-        const systemMessage = messages.find(m => m.role === 'system');
-        const userMessages = messages.filter(m => m.role !== 'system');
+        let systemMessage = messages.find(m => m.role === 'system');
+        let userMessages = messages.filter(m => m.role !== 'system');
+
+        // Fix for "contents is not specified" error:
+        // If there are no user messages, but there is a system message,
+        // treat the system message as the user prompt (content).
+        // Gemini requires at least one message in 'contents'.
+        if (userMessages.length === 0 && systemMessage) {
+            userMessages = [{ role: 'user', content: systemMessage.content }];
+            systemMessage = undefined; // Do not duplicate as systemInstruction
+        }
 
         const body = {
             contents: userMessages.map(m => ({
@@ -212,32 +368,55 @@ export class LLMService {
             ...(systemMessage && { systemInstruction: { parts: [{ text: systemMessage.content }] } })
         };
 
-        const response = await fetch(url, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(body)
-        });
+        for (let attempt = 0; attempt < GOOGLE_KEYS.length; attempt++) {
+            const currentKey = GOOGLE_KEYS[currentGoogleKeyIndex];
+            try {
+                const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${currentKey}`;
 
-        if (!response.ok) {
-            const errorText = await response.text();
-            console.error('Google API Error Details:', {
-                status: response.status,
-                statusText: response.statusText,
-                url: url,
-                model: model,
-                errorBody: errorText
-            });
-            throw new Error(`Google API Error (${response.status}): ${errorText}`);
+                const response = await fetch(url, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(body)
+                });
+
+                if (!response.ok) {
+                    if (response.status === 429 || response.status === 403) {
+                        console.warn(`Google Key ${currentGoogleKeyIndex + 1} exhausted (${response.status}). Switching...`);
+                        currentGoogleKeyIndex = (currentGoogleKeyIndex + 1) % GOOGLE_KEYS.length;
+
+                        // Add a small delay before retrying with the next key to avoid tight loop bombardment
+                        await new Promise(resolve => setTimeout(resolve, 1000));
+                        continue;
+                    }
+
+                    const errorText = await response.text();
+                    console.error('Google API Error Details:', {
+                        status: response.status,
+                        statusText: response.statusText,
+                        url: url,
+                        model: model,
+                        errorBody: errorText
+                    });
+                    throw new Error(`Google API Error (${response.status}): ${errorText}`);
+                }
+
+                const data = await response.json();
+                const responseText = data.candidates?.[0]?.content?.parts?.[0]?.text;
+
+                if (!responseText) {
+                    console.error('[Google API] Unexpected response structure:', JSON.stringify(data, null, 2));
+                }
+
+                return responseText || 'No response';
+
+            } catch (e: any) {
+                lastError = e;
+                if (!e.message.includes("Google API Error") && !e.message.includes("exhausted")) {
+                    throw e;
+                }
+            }
         }
-
-        const data = await response.json();
-        const responseText = data.candidates?.[0]?.content?.parts?.[0]?.text;
-
-        if (!responseText) {
-            console.error('[Google API] Unexpected response structure:', JSON.stringify(data, null, 2));
-        }
-
-        return responseText || 'No response';
+        throw lastError || new Error("All Google keys failed.");
     }
 
     private static async chatGroq(model: string, messages: LLMMessage[], options?: { max_tokens?: number; temperature?: number }): Promise<string> {

@@ -15,6 +15,8 @@ interface ControlPanelProps {
     onDomainChange: (domain: Domain) => void;
     selectedLanguage: 'en' | 'ja';
     onLanguageChange: (language: 'en' | 'ja') => void;
+    modelStatuses: Record<string, 'ok' | 'error' | 'loading'>;
+    onCheckAvailability: () => void;
 }
 
 export const ControlPanel = ({
@@ -29,7 +31,9 @@ export const ControlPanel = ({
     selectedDomain,
     onDomainChange,
     selectedLanguage,
-    onLanguageChange
+    onLanguageChange,
+    modelStatuses,
+    onCheckAvailability
 }: ControlPanelProps) => {
     const handleSelectAll = () => {
         models.forEach(model => {
@@ -109,7 +113,15 @@ export const ControlPanel = ({
                             <span className="font-semibold text-xs uppercase tracking-wider">Select Models</span>
                         </div>
                         {/* Quick Selection Buttons */}
-                        <div className="flex gap-1">
+                        <div className="flex gap-1 items-center">
+                            <button
+                                onClick={onCheckAvailability}
+                                disabled={isLoadingModels || models.length === 0}
+                                className="px-2 py-1 text-[10px] bg-green-500/20 hover:bg-green-500/30 text-green-300 rounded transition-colors border border-green-500/30 disabled:opacity-30 disabled:cursor-not-allowed mr-2"
+                                title="Check Availability of all models"
+                            >
+                                Check Status
+                            </button>
                             <button
                                 onClick={handleSelectAll}
                                 disabled={isLoadingModels || models.length === 0}
@@ -144,7 +156,7 @@ export const ControlPanel = ({
                                     className={`flex items-center gap-2 px-2 py-1.5 rounded cursor-pointer transition-all ${selectedModelIds.includes(model.id)
                                         ? 'bg-cyan-500/20 border border-cyan-500/40'
                                         : 'bg-gray-800/30 border border-gray-700/30 hover:bg-gray-700/40'
-                                        }`}
+                                        } ${modelStatuses[model.id] === 'error' ? 'opacity-50' : ''}`}
                                 >
                                     <input
                                         type="checkbox"
@@ -152,7 +164,21 @@ export const ControlPanel = ({
                                         onChange={() => onToggleModel(model.id)}
                                         className="w-3 h-3 rounded accent-cyan-500"
                                     />
-                                    <span className="text-xs text-gray-200 flex-1 truncate">{model.name}</span>
+                                    <div className="flex-1 flex items-center justify-between overflow-hidden">
+                                        <span className={`text-xs truncate ${modelStatuses[model.id] === 'error' ? 'text-red-400 line-through' : 'text-gray-200'}`}>
+                                            {model.name}
+                                        </span>
+                                        {/* Status Indicator */}
+                                        {modelStatuses[model.id] === 'loading' && (
+                                            <div className="w-2 h-2 rounded-full bg-yellow-400 animate-pulse ml-2" title="Checking..." />
+                                        )}
+                                        {modelStatuses[model.id] === 'ok' && (
+                                            <div className="w-2 h-2 rounded-full bg-green-400 ml-2" title="Available" />
+                                        )}
+                                        {modelStatuses[model.id] === 'error' && (
+                                            <div className="w-2 h-2 rounded-full bg-red-400 ml-2" title="Unavailable / Rate Limited" />
+                                        )}
+                                    </div>
                                 </label>
                             ))}
                         </div>

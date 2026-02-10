@@ -50,9 +50,22 @@ export class MetaBlockParser {
             conclusion: ''
         };
 
+        // Support simplified Reason/Conclusion format
+        const reasonMatch = response.match(/\*\*Reason:?\*\*\s*([\s\S]*?)(?=\*\*|$)/i);
+        if (reasonMatch) {
+            // Treat Reason as a combination of premise and inference
+            result.premise = [reasonMatch[1].trim()];
+        }
+
+        const conclusionSimpleMatch = response.match(/\*\*Conclusion:?\*\*\s*([\s\S]*?)(?=\*\*|$)/i);
+        if (conclusionSimpleMatch) {
+            result.conclusion = conclusionSimpleMatch[1].trim();
+        }
+
+        // Fallback to traditional MRDE format
         // Extract Premise section
         const premiseMatch = response.match(/\*\*Premise:?\*\*\s*([\s\S]*?)(?=\*\*|$)/i);
-        if (premiseMatch) {
+        if (premiseMatch && !reasonMatch) {
             result.premise = this.extractListItems(premiseMatch[1]);
         }
 
@@ -62,10 +75,12 @@ export class MetaBlockParser {
             result.inference = this.extractListItems(inferenceMatch[1]);
         }
 
-        // Extract Conclusion section
-        const conclusionMatch = response.match(/\*\*Conclusion:?\*\*\s*([\s\S]*?)(?=\*\*|$)/i);
-        if (conclusionMatch) {
-            result.conclusion = conclusionMatch[1].trim();
+        // Extract Conclusion section (traditional format)
+        if (!conclusionSimpleMatch) {
+            const conclusionMatch = response.match(/\*\*Conclusion:?\*\*\s*([\s\S]*?)(?=\*\*|$)/i);
+            if (conclusionMatch) {
+                result.conclusion = conclusionMatch[1].trim();
+            }
         }
 
         return result;
@@ -111,7 +126,8 @@ export class MetaBlockParser {
                 conclusion: data.conclusion || ''
             },
             confidence: this.parseNumber(data.confidence, 0.5),
-            novelty: this.parseNumber(data.novelty, 0.3),
+            // Novelty is now optional - use default if not provided
+            novelty: data.novelty !== undefined ? this.parseNumber(data.novelty, 0.5) : 0.5,
             evidence: data.evidence
         };
     }
